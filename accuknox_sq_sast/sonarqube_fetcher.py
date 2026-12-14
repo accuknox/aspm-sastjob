@@ -274,22 +274,25 @@ class SonarQubeFetcher:
                 Logger.get_logger().error(f"Error fetching project {key}: {str(e)}")
                 return False, None, str(e)
 
-    async def _get_main_branch(self, key):
+    async def list_branches(self, key):
+        """
+        Return the project's branches as dicts with "name" and "isMain".
+        Raises RuntimeError if SonarQube can't list them (e.g. unknown project).
+        """
         async with aiohttp.ClientSession() as session:
             response = await self._async_sq_api(session, f"{self.sq_url}/api/project_branches/list", {"project": key})
         if response is None:
             raise RuntimeError(f"Could not list the branches of {key}")
+        branches = []
         for branch in response.get("branches", []):
-            if branch.get("isMain"):
-                return branch["name"]
-        raise RuntimeError(f"SonarQube reports no main branch for {key}")
+            branches.append({"name": branch["name"], "isMain": bool(branch.get("isMain"))})
+        return branches
 
-    async def fetch_main_branch(self, key):
+    async def fetch_branch(self, key, branch):
         """
-        Fetch the main branch of one project and return the saved file's path.
+        Fetch one branch of one project and return the saved file's path.
         Raises RuntimeError, without saving anything, if any finding is missing.
         """
-        branch = await self._get_main_branch(key)
         ok, path, message = await self._get_results_async(key, branch)
         if not ok:
             raise RuntimeError(message)
