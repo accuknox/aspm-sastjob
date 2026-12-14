@@ -8,6 +8,14 @@ import urllib.parse
 import os
 import traceback
 
+PAGE_SIZE = 500
+# SonarQube search APIs return at most 10,000 results (20 pages of 500).
+MAX_RESULTS = 10000
+MAX_ATTEMPTS = 3
+# Rate limiting and temporary server errors; anything else will not get better on retry.
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+
 class SonarQubeFetcher:
     def __init__(self, sq_url, auth_token, sq_projects=".*", sq_org="", report_path=""):
         self.sq_url = sq_url.rstrip('/')
@@ -17,66 +25,162 @@ class SonarQubeFetcher:
         self.report_path = report_path
         self.pbar = None
 
-    async def _async_sq_api(self, session, api, params):
+    async def _request(self, session, api, params):
+        """
+        GET a SonarQube API, retrying network errors, rate limiting and 5xx.
+        Returns (data, error, status): data is None when the request failed.
+        """
         if self.pbar is None:
             self.pbar = tqdm(desc="API Calls")
-        self.pbar.update(1)
 
         auth = aiohttp.BasicAuth(self.auth_token, '')
-        async with session.get(api, params=params, auth=auth) as response:
-            if response.status == 401:
-                Logger.get_logger().error("SonarQube authentication error")
-                return None
-            if response.status != 200:
-                Logger.get_logger().error(f"SonarQube API error: {response.status}")
-                return None
-            data = await response.json()
-            if "errors" in data:
-                Logger.get_logger().error(f"SonarQube API error: {data['errors'][0]['msg']}")
-                return None
-            return data
-
-    async def _get_issues_batch(self, session, api, params):
-        data = await self._async_sq_api(session, api, params)
-        return data.get("issues", []) if data else []
-
-    async def _get_hotspots_batch(self, session, api, params):
-        data = await self._async_sq_api(session, api, params)
-        return data.get("hotspots", []) if data else []
-
-    async def _get_issue_details(self, session, issue, is_hotspot=False):
-        if is_hotspot:
-            params = {"hotspot": issue["key"]}
-            api = f"{self.sq_url}/api/hotspots/show"
-        else:
-            params = {"key": issue["rule"]}
-            if self.sq_org:
-                params["organization"] = self.sq_org
-            api = f"{self.sq_url}/api/rules/show"
-
-        max_retries = 3
-        for attempt in range(max_retries):
+        error, status = None, None
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            self.pbar.update(1)
             try:
-                data = await self._async_sq_api(session, api, params)
-                if is_hotspot and "rule" in data:
-                    rule = data["rule"]
-                    issue.update({
-                        "name": rule.get("name", "None"),
-                        "riskDescription": rule.get("riskDescription", "None"),
-                        "vulnerabilityDescription": rule.get("vulnerabilityDescription", "None"),
-                        "fixRecommendations": rule.get("fixRecommendations", "None"),
-                        "comments": data.get("comment", [])
-                    })
-                elif not is_hotspot and "rule" in data:
-                    desc = data["rule"].get("htmlDesc") or data["rule"].get("descriptionSections", "No Description Available.")
-                    issue["description"] = desc
-                break
-            except Exception:
-                if attempt == max_retries - 1:
-                    raise
-                await asyncio.sleep(5)
+                async with session.get(api, params=params, auth=auth) as response:
+                    status = response.status
+                    if status == 200:
+                        data = await response.json()
+                        if "errors" in data:
+                            return None, data['errors'][0]['msg'], status
+                        return data, None, status
+                    error = await self._describe_error(response)
+                    if status not in RETRY_STATUSES:
+                        return None, error, status
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+                error, status = f"{type(e).__name__}: {e}", None
+            if attempt < MAX_ATTEMPTS:
+                await asyncio.sleep(attempt)
+        return None, error, status
 
-        return issue
+    @staticmethod
+    async def _describe_error(response):
+        if response.status == 401:
+            return "HTTP 401: SonarQube authentication error, check the token"
+        if response.status == 403:
+            return "HTTP 403: the token has no permission to browse this project"
+        try:
+            body = await response.json(content_type=None)
+            return f"HTTP {response.status}: {body['errors'][0]['msg']}"
+        except (ValueError, KeyError, IndexError, TypeError, aiohttp.ClientError):
+            return f"HTTP {response.status}"
+
+    async def _async_sq_api(self, session, api, params):
+        data, error, status = await self._request(session, api, params)
+        if data is None:
+            Logger.get_logger().error(f"SonarQube API error on {api.replace(self.sq_url, '')}: {error}")
+        return data
+
+    async def _fetch_all_pages(self, session, api, params, field, project_key, first_page):
+        """
+        Fetch the remaining pages of a search whose first page is given.
+        Returns (items, error): error says why the list is incomplete, or is None.
+        """
+        total = first_page.get("paging", {}).get("total", first_page.get("total", 0))
+        if total > MAX_RESULTS:
+            return [], f"{total} found, but SonarQube returns at most {MAX_RESULTS}"
+
+        page_count = (total + PAGE_SIZE - 1) // PAGE_SIZE
+        tasks = [self._async_sq_api(session, api, {**params, "p": p}) for p in range(2, page_count + 1)]
+        pages = [first_page] + await asyncio.gather(*tasks)
+
+        # Keyed by SonarQube key: if results shift between pages (an analysis
+        # finished mid-fetch), one finding can repeat while another is skipped.
+        items = {}
+        for number, page in enumerate(pages, start=1):
+            if page is None:
+                return [], f"page {number} of {page_count} failed"
+            for item in page.get(field, []):
+                if item.get("project", project_key) != project_key:
+                    return [], f"SonarQube returned {field} of another project ({item.get('project')})"
+                items[item["key"]] = item
+
+        if len(items) != total:
+            return [], f"fetched {len(items)} of {total}; the results changed during the fetch, try again"
+        return list(items.values()), None
+
+    async def _get_issue_list(self, session, key, branch):
+        api = f"{self.sq_url}/api/issues/search"
+        params = {"componentKeys": key, "ps": PAGE_SIZE, "p": 1, "additionalFields": "comments", "resolved": "false"}
+        if branch:
+            params["branch"] = branch
+        first_page = await self._async_sq_api(session, api, params)
+        if first_page is None:
+            return [], "the request failed"
+        return await self._fetch_all_pages(session, api, params, "issues", key, first_page)
+
+    async def _get_hotspot_list(self, session, key, branch):
+        api = f"{self.sq_url}/api/hotspots/search"
+        base_params = {"ps": PAGE_SIZE, "p": 1, "status": "TO_REVIEW"}
+        if branch:
+            base_params["branch"] = branch
+
+        # Newer SonarQube Server names the parameter `project` and ignores
+        # `projectKey`; older servers and SonarCloud need `projectKey`.
+        params = {"project": key, **base_params}
+        first_page, error, status = await self._request(session, api, params)
+        if first_page is None and status == 400:
+            params = {"projectKey": key, **base_params}
+            first_page, retry_error, status = await self._request(session, api, params)
+            # Keep both: either message may be the real one, depending on the server version.
+            error = f"{error}; with projectKey: {retry_error}"
+        if first_page is None:
+            Logger.get_logger().error(f"SonarQube API error on /api/hotspots/search: {error}")
+            return [], "the request failed"
+        return await self._fetch_all_pages(session, api, params, "hotspots", key, first_page)
+
+    @staticmethod
+    def _has_code_location(finding):
+        # The same test the AccuKnox backend uses. Without a code location the
+        # backend identifies an issue by the "how to fix" part of its rule description.
+        text_range = finding.get("textRange") or {}
+        return text_range.get("startOffset") is not None and bool(text_range.get("endOffset"))
+
+    async def _get_rule_description(self, session, rule_key):
+        """Returns (description, request_failed); description is None if there is none."""
+        params = {"key": rule_key}
+        if self.sq_org:
+            params["organization"] = self.sq_org
+        data = await self._async_sq_api(session, f"{self.sq_url}/api/rules/show", params)
+        if data is None:
+            return None, True
+        if "rule" not in data:
+            return None, False
+        rule = data["rule"]
+        return rule.get("htmlDesc") or rule.get("descriptionSections", "No Description Available."), False
+
+    async def _add_rule_descriptions(self, session, issues):
+        """
+        Fetch each rule's description once and add it to its issues. Returns an
+        error if a failed request left an issue without the description that
+        AccuKnox needs to identify it.
+        """
+        rule_keys = sorted({issue["rule"] for issue in issues})
+        results = await asyncio.gather(*[self._get_rule_description(session, k) for k in rule_keys])
+        result_by_rule = dict(zip(rule_keys, results))
+
+        for issue in issues:
+            description, request_failed = result_by_rule[issue["rule"]]
+            if description is not None:
+                issue["description"] = description
+            elif request_failed and not self._has_code_location(issue):
+                return (f"the description of rule {issue['rule']} could not be fetched, and issue "
+                        f"{issue['key']} has no code location, so AccuKnox needs it to identify the issue")
+        return None
+
+    async def _get_hotspot_details(self, session, hotspot):
+        data = await self._async_sq_api(session, f"{self.sq_url}/api/hotspots/show", {"hotspot": hotspot["key"]})
+        if data and "rule" in data:
+            rule = data["rule"]
+            hotspot.update({
+                "name": rule.get("name", "None"),
+                "riskDescription": rule.get("riskDescription", "None"),
+                "vulnerabilityDescription": rule.get("vulnerabilityDescription", "None"),
+                "fixRecommendations": rule.get("fixRecommendations", "None"),
+                "comments": data.get("comment", [])
+            })
+        return hotspot
 
     async def _get_snippet(self, session, issue):
         if "line" not in issue and "textRange" not in issue:
@@ -87,9 +191,9 @@ class SonarQubeFetcher:
         try:
             data = await self._async_sq_api(session, api, params)
             component_key = issue.get("component")
-            if component_key and component_key in data:
+            if data and component_key and component_key in data:
                 component_data = data[component_key]
-                
+
                 # Build the full snippet
                 fullSnippet = []
                 for source in component_data.get("sources", []):
@@ -111,51 +215,47 @@ class SonarQubeFetcher:
         return issue
 
     async def _process_issues(self, session, issues, is_hotspots=False):
-        detail_tasks = [self._get_issue_details(session, i, is_hotspots) for i in issues]
-        details_results = await asyncio.gather(*detail_tasks)
-        snippet_tasks = [self._get_snippet(session, i) for i in details_results]
+        if is_hotspots:
+            issues = await asyncio.gather(*[self._get_hotspot_details(session, i) for i in issues])
+        snippet_tasks = [self._get_snippet(session, i) for i in issues]
         return await asyncio.gather(*snippet_tasks)
 
+    def _incomplete(self, label, section, error):
+        # Not logged here: the caller logs the returned message.
+        message = (f"Not saving results for {label}: {section} incomplete ({error}). "
+                   "Uploading them would mark the missing findings as fixed in AccuKnox.")
+        return False, None, message
+
     async def _get_results_async(self, key, branch=None):
+        """
+        Fetch one branch and save it. Nothing is saved unless every issue and
+        hotspot was fetched: a finding missing from an upload counts as fixed.
+        Missing extra details (descriptions, snippets) only produce a warning.
+        """
+        label = f"{key} (branch {branch})" if branch else key
         async with aiohttp.ClientSession() as session:
-            api = f"{self.sq_url}/api/issues/search"
-            params = {"componentKeys": key, "ps": 500, "p": 1, "additionalFields": "comments", "resolved": "false"}
-            if branch:
-                params["branch"] = branch
-
             try:
-                initial_response = await self._async_sq_api(session, api, params)
-                all_issues = initial_response.get("issues", []) if initial_response else []
-                total = initial_response.get("total", 0)
+                issues, error = await self._get_issue_list(session, key, branch)
+                if error:
+                    return self._incomplete(label, "issues", error)
+                hotspots, error = await self._get_hotspot_list(session, key, branch)
+                if error:
+                    return self._incomplete(label, "hotspots", error)
+                error = await self._add_rule_descriptions(session, issues)
+                if error:
+                    return self._incomplete(label, "issues", error)
 
-                if total > 500:
-                    pages = min((total - 1) // 500, 19)
-                    tasks = [self._get_issues_batch(session, api, {**params, "p": p}) for p in range(2, pages + 2)]
-                    for r in await asyncio.gather(*tasks):
-                        all_issues.extend(r)
+                processed_issues = await self._process_issues(session, issues)
+                processed_hotspots = await self._process_issues(session, hotspots, is_hotspots=True)
 
-                processed_issues = await self._process_issues(session, all_issues)
+                issues_without_details = sum(1 for i in processed_issues if "description" not in i)
+                hotspots_without_details = sum(1 for h in processed_hotspots if "name" not in h)
+                if issues_without_details or hotspots_without_details:
+                    Logger.get_logger().warning(
+                        f"{label}: {issues_without_details} issue(s) and {hotspots_without_details} hotspot(s) "
+                        "saved without their description; they are still matched correctly in AccuKnox."
+                    )
 
-                # Hotspots
-                hotspots_api = f"{self.sq_url}/api/hotspots/search"
-                hotspot_params = {"projectKey": key, "ps": 500, "p": 1, "status": "TO_REVIEW"}
-                if branch:
-                    hotspot_params["branch"] = branch
-                hotspots_response = await self._async_sq_api(session, hotspots_api, hotspot_params)
-                if not hotspots_response:
-                    return False, None, "Failed to fetch hotspots"
-
-                all_hotspots = hotspots_response.get("hotspots", [])
-                total_hotspots = hotspots_response.get("paging", {}).get("total", 0)
-
-                if total_hotspots > 500:
-                    pages = min((total_hotspots - 1) // 500, 19)
-                    tasks = [self._get_hotspots_batch(session, hotspots_api, {**hotspot_params, "p": p}) for p in range(2, pages + 2)]
-                    for r in await asyncio.gather(*tasks):
-                        all_hotspots.extend(r)
-
-                processed_hotspots = await self._process_issues(session, all_hotspots, is_hotspots=True)
-                
                 # Save results
                 branch_suffix = f"-{branch.replace('/', '_')}" if branch else ""
                 # sanitise only for filename (keep original key for API)
@@ -165,11 +265,35 @@ class SonarQubeFetcher:
                 with open(issues_file, "w") as f:
                     json.dump({"branch": branch, "issues": processed_issues, "hotspots": processed_hotspots}, f, indent=2)
 
-                Logger.get_logger().info(f"Success! Data saved to {issues_file}")
-                return True, issues_file, "Success."      
+                Logger.get_logger().info(
+                    f"Saved {len(processed_issues)} issue(s) and {len(processed_hotspots)} hotspot(s) "
+                    f"for {label} to {issues_file}"
+                )
+                return True, issues_file, "Success."
             except Exception as e:
                 Logger.get_logger().error(f"Error fetching project {key}: {str(e)}")
                 return False, None, str(e)
+
+    async def _get_main_branch(self, key):
+        async with aiohttp.ClientSession() as session:
+            response = await self._async_sq_api(session, f"{self.sq_url}/api/project_branches/list", {"project": key})
+        if response is None:
+            raise RuntimeError(f"Could not list the branches of {key}")
+        for branch in response.get("branches", []):
+            if branch.get("isMain"):
+                return branch["name"]
+        raise RuntimeError(f"SonarQube reports no main branch for {key}")
+
+    async def fetch_main_branch(self, key):
+        """
+        Fetch the main branch of one project and return the saved file's path.
+        Raises RuntimeError, without saving anything, if any finding is missing.
+        """
+        branch = await self._get_main_branch(key)
+        ok, path, message = await self._get_results_async(key, branch)
+        if not ok:
+            raise RuntimeError(message)
+        return path
 
     async def process_project(self, key):
         branch_api = f"{self.sq_url}/api/project_branches/list"
@@ -223,7 +347,7 @@ class SonarQubeFetcher:
                     else:
                         Logger.get_logger().error(f"Project processing failed: {res}")
                         return f"Project processing failed: {res}"
-                    
+
                 Logger.get_logger().info(f"Success! Data saved to {all_files}")
                 return all_files
             except Exception as e:

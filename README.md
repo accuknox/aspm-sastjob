@@ -25,6 +25,21 @@ This will create a bunch of SQ-*.json files, one for every project/component fou
 
 > variables marked with '*' are mandatory configuration options
 
+### Incomplete results
+
+A branch's `SQ-*.json` is written only if every issue and hotspot was fetched. AccuKnox treats a finding missing from an upload as fixed, so an incomplete file would wrongly close findings.
+
+Results count as incomplete when any of these happens:
+
+- a page of issues or hotspots fails;
+- the number fetched doesn't match SonarQube's total (for example, an analysis finished during the fetch);
+- there are more than 10,000 issues or hotspots;
+- an issue with no code location is missing its rule description, which AccuKnox needs to identify that issue.
+
+If only extra details are missing (a hotspot's description, or a rule description for issues that have a code location), the file is written and a warning is logged. Failed requests are retried up to 3 times first.
+
+Hotspots are requested with `project=<key>`, the parameter name newer SonarQube Server versions accept. If a server rejects it, as older versions and SonarCloud do, the request is retried with `projectKey=<key>`.
+
 ## Upload reports to AccuKnox Management Portal
 
 ```bash
