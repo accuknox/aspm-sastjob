@@ -31,6 +31,9 @@ jobs:
       - name: Install build tool
         run: pip install build
 
+      - name: Set package version from tag
+        run: sed -i 's/^version = ".*"/version = "${{ github.ref_name }}"/' pyproject.toml
+
       - name: Build the package
         run: python -m build
 
