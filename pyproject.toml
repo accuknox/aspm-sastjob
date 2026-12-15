@@ -1,6 +1,6 @@
 [project]
 name = "accuknox-sq-sast"
-version = "0.1.1"
+version = "0.1.2"
 description = "AccuKnox ASPM Scanner"
 authors = [{ name = "AccuKnox", email = "accuknox@accuknox.com" }]
 
